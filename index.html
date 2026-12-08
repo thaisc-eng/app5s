@@ -402,6 +402,8 @@
 <div id="app" style="display:none">
 
   <!-- ===== HOME ===== -->
+  <!-- Aviso de internet / respostas guardadas no tablet -->
+  <div id="bannerOffline" role="status" aria-live="polite" onclick="cliqueAvisoFila()" style="display:none;position:fixed;left:0;right:0;bottom:0;z-index:9998;color:#fff;font-size:13px;font-weight:600;padding:8px 12px;text-align:center;cursor:pointer;line-height:1.35"></div>
   <!-- Banner Modo Teste -->
   <div id="bannerModoTeste" style="display:none;position:fixed;top:0;left:0;right:0;z-index:9999;background:#e65100;color:#fff;font-size:13px;font-weight:600;padding:6px 12px;align-items:center;justify-content:space-between">
     <span>🧪 MODO TESTE — gravações no SharePoint estão bloqueadas</span>
@@ -1116,7 +1118,7 @@ const msalConfig = {
     authority: CONFIG.authority,
     redirectUri: CONFIG.redirectUri,
   },
-  cache: { cacheLocation: "sessionStorage", storeAuthStateInCookie: false },
+  cache: { cacheLocation: "localStorage", storeAuthStateInCookie: false },
 };
 const msalInstance = new msal.PublicClientApplication(msalConfig);
 
@@ -1206,7 +1208,8 @@ async function getToken() {
     _spTok = resp.accessToken;
     _spTokExp = resp.expiresOn ? new Date(resp.expiresOn).getTime() : Date.now() + 30 * 60000;
     return _spTok;
-  } catch {
+  } catch (e) {
+    if (!navigator.onLine || ehErroRede(e)) { marcarOffline(true); throw new ErroOffline(); }
     _saindoPorLogin = true;
     try { sessionStorage.setItem('app5s_motivo', 'a sessão Microsoft precisou ser renovada'); } catch (e) {}
     await msalInstance.acquireTokenRedirect({ scopes: SP_SCOPES, account: currentUser });
@@ -1221,7 +1224,8 @@ async function getGraphToken() {
     _grTok = resp.accessToken;
     _grTokExp = resp.expiresOn ? new Date(resp.expiresOn).getTime() : Date.now() + 30 * 60000;
     return _grTok;
-  } catch {
+  } catch (e) {
+    if (!navigator.onLine || ehErroRede(e)) { marcarOffline(true); throw new ErroOffline(); }
     _saindoPorLogin = true;
     try { sessionStorage.setItem('app5s_motivo', 'a sessão Microsoft precisou ser renovada'); } catch (e) {}
     await msalInstance.acquireTokenRedirect({ scopes: GRAPH_SCOPES, account: currentUser });
@@ -1237,33 +1241,56 @@ function spListUrl(list) {
 }
 
 async function spGet(list, filter = '', select = '', orderby = '') {
-  const token = await getToken();
   let url = `${spListUrl(list)}/items?$top=5000`;
   if (filter)  url += `&$filter=${encodeURIComponent(filter)}`;
   if (select)  url += `&$select=${select}`;
   if (orderby) url += `&$orderby=${orderby}`;
-  const r = await fetch(url, {
-    headers: {
-      'Authorization': 'Bearer ' + token,
-      'Accept': 'application/json;odata=nometadata',
-    }
-  });
-  if (!r.ok) throw new Error('Erro ao buscar dados: ' + r.status + ' ' + r.statusText);
-  const data = await r.json();
-  return data.value || [];
+  let dados;
+  try {
+    const token = await getToken();
+    const r = await fetchRede(url, {
+      headers: {
+        'Authorization': 'Bearer ' + token,
+        'Accept': 'application/json;odata=nometadata',
+      }
+    });
+    if (!r.ok) throw new Error('Erro ao buscar dados: ' + r.status + ' ' + r.statusText);
+    dados = (await r.json()).value || [];
+    cacheGuardar(url, dados);
+    marcarOffline(false);
+  } catch (e) {
+    if (!ehErroRede(e)) throw e;
+    const c = await cacheLer(url);
+    if (c === undefined) throw new ErroOffline('Sem internet, e esta tela ainda não tinha sido aberta neste tablet com internet.');
+    marcarOffline(true);
+    dados = c;
+  }
+  return list === LISTS.auditoria ? dados.map(x => sobreporFila(list, x)) : dados;
 }
 
 async function spGetItem(list, id) {
-  const token = await getToken();
   const url = `${spListUrl(list)}/items(${id})`;
-  const r = await fetch(url, {
-    headers: {
-      'Authorization': 'Bearer ' + token,
-      'Accept': 'application/json;odata=nometadata',
-    }
-  });
-  if (!r.ok) throw new Error('Item não encontrado');
-  return await r.json();
+  let item;
+  try {
+    const token = await getToken();
+    const r = await fetchRede(url, {
+      headers: {
+        'Authorization': 'Bearer ' + token,
+        'Accept': 'application/json;odata=nometadata',
+      }
+    });
+    if (!r.ok) throw new Error('Item não encontrado');
+    item = await r.json();
+    cacheGuardar(url, item);
+    marcarOffline(false);
+  } catch (e) {
+    if (!ehErroRede(e)) throw e;
+    const c = await cacheLer(url);
+    if (c === undefined) throw new ErroOffline('Sem internet, e este item ainda não tinha sido aberto neste tablet com internet.');
+    marcarOffline(true);
+    item = c;
+  }
+  return sobreporFila(list, item);
 }
 
 async function spPost(list, body) {
@@ -1362,6 +1389,10 @@ async function initApp() {
     document.querySelectorAll('.admin-only').forEach(el => {
       el.style.display = isAdmin ? '' : 'none';
     });
+
+    // Respostas que ficaram guardadas no tablet
+    await filaRecarregarMem();
+    enviarFila();
 
     // Pré-carregar dados
     await Promise.all([
@@ -1905,7 +1936,7 @@ async function limparResposta(pergId) {
   if (!confirm('Apagar a resposta desta pergunta?')) return;
   showLoading(true);
   try {
-    await spPatch(LISTS.auditoria, pergId, {
+    await gravarResposta(pergId, {
       pontuacao: null,
       descricao_constatacao1: null,
       descricao_constatacao2: null,
@@ -1947,7 +1978,7 @@ async function responderRapido(pergId, pontuacao) {
   const p = _perguntasCache.find(x => Number(x.ID) === Number(pergId));
   if (!p) {                       // plano B: não achou na memória, usa o jeito antigo
     showLoading(true);
-    try { await spPatch(LISTS.auditoria, pergId, { pontuacao }); await recarregarPerguntas(); }
+    try { await gravarResposta(pergId, { pontuacao }); await recarregarPerguntas(); }
     catch (e) { showToast('Erro: ' + e.message); showLoading(false); }
     return;
   }
@@ -1955,11 +1986,11 @@ async function responderRapido(pergId, pontuacao) {
   p.pontuacao = pontuacao;        // marca na hora, antes de gravar
   _pendentes.set(Number(pergId), pontuacao);
   redesenharPerguntas();
-  const tarefa = spPatch(LISTS.auditoria, pergId, { pontuacao })
+  const tarefa = gravarResposta(pergId, { pontuacao })   // guarda no tablet e envia quando der
     .catch(e => {
-      p.pontuacao = anterior;     // não gravou: desfaz a marcação e avisa
+      p.pontuacao = anterior;     // não conseguiu nem guardar no tablet: desfaz a marcação e avisa
       redesenharPerguntas();
-      showToast('Não foi possível gravar esta resposta. Tente de novo. (' + (e.message || e).toString().slice(0, 80) + ')');
+      showToast('Não foi possível guardar esta resposta. Tente de novo. (' + (e.message || e).toString().slice(0, 80) + ')');
     })
     .finally(() => { _gravacoes.delete(tarefa); _pendentes.delete(Number(pergId)); });
   _gravacoes.add(tarefa);
@@ -2110,8 +2141,12 @@ async function abrirEditPergunta(id, texto, pontuacao) {
     const r = await fetch(`${spListUrl(LISTS.auditoria)}/items(${id})?$select=${campos.join(',')}`, {
       headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json;odata=nometadata' }
     });
-    if (r.ok) item = await r.json(); else falhou = true;
+    if (r.ok) item = sobreporFila(LISTS.auditoria, await r.json()); else falhou = true;
   } catch (e) { falhou = true; }
+  if (falhou) {                       // sem internet: usa a cópia que já está na tela (com o que está na fila)
+    const c = (_perguntasCache || []).find(x => Number(x.ID) === Number(id));
+    if (c) { item = c; falhou = false; }
+  }
   // se não deu para ler o que já estava gravado, NÃO deixa salvar (para não apagar nada sem querer)
   currentPergunta = { id, item, falhou };
 
@@ -2121,7 +2156,13 @@ async function abrirEditPergunta(id, texto, pontuacao) {
     if (!String(d).trim() && !f) continue;
     editOrig.add(n);
     const sp = separarLocal(d);
-    editRows.push({ slot: n, desc: sp.desc, local: sp.local, fotoRaw: f, fotoUrl: extrairUrlFoto(f, id), file: null, preview: '', apagarFoto: false });
+    let fotoUrl = null;
+    if (ehFotoPendente(f)) {          // foto guardada no tablet, ainda não enviada
+      const fi = _filaMem.get(Number(id));
+      const fb = fi && fi.fotos && fi.fotos[n];
+      fotoUrl = fb && fb.blob ? URL.createObjectURL(fb.blob) : null;
+    } else fotoUrl = extrairUrlFoto(f, id);
+    editRows.push({ slot: n, desc: sp.desc, local: sp.local, fotoRaw: f, fotoUrl, file: null, preview: '', apagarFoto: false });
   }
   if (document.getElementById('epPontuacao').value === 'Não Conforme' && !editRows.length) novaLinhaNC();
   renderConstatacoes();
@@ -2176,6 +2217,11 @@ function renderConstatacoes() {
 }
 
 async function carregarFotoThumb(url, n) {
+  if (String(url).startsWith('blob:')) {
+    const img = document.getElementById(`fotoThumb${n}`);
+    if (img) { img.src = url; img._blobUrl = url; }
+    return;
+  }
   try {
     const token = await getToken();
     const r = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
@@ -2330,28 +2376,15 @@ async function salvarPergunta() {
 
   showLoading(true);
   try {
-    const token = await getToken();
     const patch = { pontuacao: pont };
+    const fotos = [];
     const usados = new Set();
     for (const r of validas) {
       usados.add(r.slot);
       patch['descricao_constatacao' + r.slot] = (r.local ? `[${r.local}] ` : '') + r.desc.trim();
       if (r.file) {
         const ext = ((r.file.name || 'foto.jpg').split('.').pop() || 'jpg').replace(/[^a-z0-9]/gi, '') || 'jpg';
-        const nomeArquivo = `aud_${currentPergunta.id}_f${r.slot}_${Date.now()}.${ext}`;
-        const folder = await getFotosFolder();
-        const resp = await fetch(`${CONFIG.spSite}/_api/web/GetFolderByServerRelativeUrl('${folder}')/Files/add(overwrite=true,url='${nomeArquivo}')`, {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json;odata=nometadata', 'Content-Type': 'application/octet-stream' },
-          body: await r.file.arrayBuffer()
-        });
-        if (!resp.ok) throw new Error(`não foi possível enviar a foto da não conformidade ${editRows.indexOf(r) + 1}. Tente de novo.`);
-        const serverRelativeUrl = (await resp.json()).ServerRelativeUrl;
-        // Thumbnail field exige JSON serializado como string
-        patch['foto' + r.slot] = JSON.stringify({
-          type: 'thumbnail', fileName: serverRelativeUrl.split('/').pop(), fieldName: 'foto' + r.slot,
-          serverUrl: 'https://inovaeletronicos.sharepoint.com', serverRelativeUrl
-        });
+        fotos.push({ slot: r.slot, blob: r.file, ext });   // a foto fica guardada no tablet e sobe com a resposta
       } else if (r.apagarFoto) {
         patch['foto' + r.slot] = null;
       }
@@ -2362,11 +2395,11 @@ async function salvarPergunta() {
       patch['descricao_constatacao' + n] = null;
       if (editOrig.has(n)) patch['foto' + n] = null;
     }
-    await spPatch(LISTS.auditoria, currentPergunta.id, patch);
+    await gravarResposta(currentPergunta.id, patch, fotos);
     marcarSuja(true);
     closeModal('modalEditPergunta');
     await recarregarPerguntas();
-    showToast('Resposta salva!');
+    showToast(navigator.onLine && !_offline ? 'Resposta salva!' : 'Resposta guardada no tablet. Será enviada quando a internet voltar.');
   } catch (e) {
     showToast('Erro: ' + e.message);     // a janela continua aberta para tentar de novo
     showLoading(false);
@@ -2418,6 +2451,18 @@ async function salvarAuditoria(destino, deSaida) {
   showLoading(true);
   try {
     await aguardarGravacoes();
+    await enviarFila();
+    const naFila = await contarFila(currentAuditoria.ID);
+    if (naFila) {
+      showLoading(false);
+      const sairPara = destino || 'relacaoAuditorias';
+      if (deSaida) {
+        if (confirm(`Há ${naFila} resposta(s) guardada(s) no tablet esperando internet.\n\nElas continuam guardadas e serão enviadas sozinhas quando a conexão voltar. Para concluir a auditoria, abra-a de novo com internet.\n\nSair mesmo assim?`)) navigate(sairPara);
+      } else {
+        alert(`Há ${naFila} resposta(s) guardada(s) no tablet esperando internet.\n\nO envio é automático. Para concluir, aguarde a conexão voltar e toque em Salvar de novo.`);
+      }
+      return;
+    }
     // Calcular totais
     const perguntas = await spGet(LISTS.auditoria,
       `id_formulario_auditoria eq '${currentAuditoria.ID}'`);
@@ -5275,7 +5320,7 @@ async function escApagarAtual() {
 // ===========================================================
 const DSH = {
   binId: '69cd68d2856a682189ee6aea',
-  binKey: '$2a$10$KNdROZHfjqd6AoL4WBeAN.daX384YekFBY7Af7iXNeRF3UBeOvkcC',
+  get binKey() { try { return localStorage.getItem('app5s_chave_historico') || ''; } catch { return ''; } },
   inicioApp: 7,          // ord 7 = agosto/2026: daqui em diante a nota vem das auditorias do app
   meta: 18,
   lookback: 6,
@@ -5320,8 +5365,17 @@ const DSH_LEGENDA = `<div class="dsh-legenda">
   <span style="background:#F0FAF0;color:#1E7E34">Bom — 18 ou mais ✔ Meta</span></div>`;
 
 // ---------- Carga de dados ----------
+let dshSemChave = false;
+function dshInformarChave() {
+  const k = prompt('Cole a chave do histórico (jan a jul/2026).\nEla fica guardada só neste aparelho.');
+  if (!k || !k.trim()) return;
+  try { localStorage.setItem('app5s_chave_historico', k.trim()); } catch (e) { showToast('Não foi possível guardar a chave.'); return; }
+  dshPub = null; dshCache = {}; dshCarregarTudo(false);
+}
 async function dshCarregarPublicado() {
   if (dshPub !== null) return;
+  dshSemChave = !DSH.binKey;
+  if (dshSemChave) { dshPub = false; return; }
   try {
     const r = await fetch(`https://api.jsonbin.io/v3/b/${DSH.binId}/latest`, { headers: { 'X-Master-Key': DSH.binKey } });
     if (!r.ok) throw new Error(r.status);
@@ -5539,7 +5593,9 @@ function dshRender() {
   document.getElementById('dshTriField').style.display = (dshAba === 'trimestral' || (tv && tvModo === 'trimestral')) ? '' : 'none';
   if (dshAba === 'trimestral' && !dshTriEscolhido) { document.getElementById('dshTri').value = String(Math.floor(mi / 3)); dshTriEscolhido = true; }
   const semHist = ano === 2026 && dshPub === false && (porPeriodo || ord < DSH.inicioApp);
-  fonte.innerHTML = semHist ? '⚠️ <b>Histórico indisponível:</b> não foi possível ler os meses até julho/2026 (dashboard antigo). Toque em 🔄 para tentar de novo.' : '';
+  fonte.innerHTML = !semHist ? '' : dshSemChave
+    ? '🔑 Para ver jan a jul/2026, informe a chave do histórico (só uma vez neste aparelho). <button type="button" class="btn btn-sm btn-outline" style="width:auto;margin:0 0 0 6px" onclick="dshInformarChave()">Informar chave</button>'
+    : '⚠️ <b>Histórico indisponível:</b> não foi possível ler os meses até julho/2026 (dashboard antigo). Toque em 🔄 para tentar de novo.';
   fonte.style.display = semHist ? '' : 'none';
   if (dshAba === 'placar') dshRenderPlacar(ord, R);
   else if (dshAba === 'trimestral') dshRenderTrimestral(ano);
@@ -6355,6 +6411,237 @@ function dshConferenciaHtml(ord, R) {
     <div style="font-size:12px;color:#888;margin-bottom:6px">Compara os conformes do app com os que foram lançados no dashboard antigo neste mês. É só para conferir; nada é alterado.</div>
     ${dif.length ? `<div style="font-size:13px;color:#e65100;line-height:1.6">${dif.map(d => '⚠️ ' + escapeHtml(d)).join('<br>')}</div>`
                  : '<div style="font-size:13px;color:#2e7d32">✅ Os conformes deste mês batem com o dashboard antigo.</div>'}</div>`;
+}
+
+
+// ===========================================================
+// MODO OFFLINE
+// - Leituras: cada consulta ao SharePoint fica guardada no tablet. Sem internet, o app usa a última cópia.
+// - Respostas (👍 👎 ✏️ 🗑️, descrições e fotos): ficam numa fila guardada no tablet e são enviadas
+//   sozinhas quando a internet volta. Nada se perde se o app fechar ou o tablet reiniciar.
+// - Concluir a auditoria só é liberado com a fila vazia (para o ranking não ficar errado).
+// ===========================================================
+class ErroOffline extends Error {
+  constructor(msg) { super(msg || 'Sem internet no momento.'); this.offline = true; }
+}
+function ehErroRede(e) {
+  if (!e) return false;
+  if (e.offline || e instanceof TypeError || e.name === 'AbortError' || e.name === 'TimeoutError') return true;
+  return /network|offline|timed?_?out|failed to fetch|load failed|connect|no_network/i.test(String(e.errorCode || '') + ' ' + String(e.message || ''));
+}
+// fetch com limite de tempo: internet ruim não pode deixar o app travado esperando
+async function fetchRede(url, opts = {}, ms = 25000) {
+  if (!navigator.onLine) throw new ErroOffline();
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctl.signal }); }
+  catch (e) { throw ehErroRede(e) ? new ErroOffline() : e; }
+  finally { clearTimeout(t); }
+}
+
+// ---------- Banco local (IndexedDB) ----------
+let _offDb = null;
+function offDb() {
+  if (_offDb) return _offDb;
+  _offDb = new Promise((ok, erro) => {
+    const req = indexedDB.open('app5s_offline', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('fila')) db.createObjectStore('fila', { keyPath: 'pergId' });
+      if (!db.objectStoreNames.contains('cache')) db.createObjectStore('cache', { keyPath: 'url' });
+    };
+    req.onsuccess = () => ok(req.result);
+    req.onerror = () => { _offDb = null; erro(req.error); };
+  });
+  return _offDb;
+}
+async function idb(store, modo, fn) {
+  const db = await offDb();
+  return new Promise((ok, erro) => {
+    const tx = db.transaction(store, modo);
+    const r = fn(tx.objectStore(store));
+    tx.oncomplete = () => ok(r && 'result' in r ? r.result : undefined);
+    tx.onerror = () => erro(tx.error);
+    tx.onabort = () => erro(tx.error);
+  });
+}
+const idbGet = (s, k) => idb(s, 'readonly', st => st.get(k));
+const idbPut = (s, v) => idb(s, 'readwrite', st => st.put(v));
+const idbDel = (s, k) => idb(s, 'readwrite', st => st.delete(k));
+const idbAll = s => idb(s, 'readonly', st => st.getAll());
+
+// ---------- Cópia local das leituras ----------
+function cacheGuardar(url, data) { idbPut('cache', { url, data, em: Date.now() }).catch(() => {}); }
+async function cacheLer(url) { try { const c = await idbGet('cache', url); return c ? c.data : undefined; } catch { return undefined; } }
+
+// Aplica por cima dos dados lidos as respostas que ainda estão na fila (para a tela mostrar o que foi respondido)
+let _filaMem = new Map();   // pergId -> item da fila (cópia em memória, sem as fotos)
+async function filaRecarregarMem() {
+  try {
+    const itens = await idbAll('fila');
+    _filaMem = new Map(itens.map(i => [Number(i.pergId), i]));
+  } catch { /* mantém a memória */ }
+  atualizarAvisoFila();
+}
+function sobreporFila(list, item) {
+  if (list !== LISTS.auditoria || !item) return item;
+  const f = _filaMem.get(Number(item.ID));
+  if (!f) return item;
+  const copia = { ...item };
+  Object.keys(f.patch).forEach(k => { copia[k] = f.patch[k]; });
+  Object.keys(f.fotos || {}).forEach(slot => { copia['foto' + slot] = '__pendente__'; });
+  return copia;
+}
+const ehFotoPendente = v => v === '__pendente__';
+
+// ---------- Aviso no topo ----------
+let _offline = !navigator.onLine, _enviando = false, _erroFila = '';
+function marcarOffline(v) { if (_offline !== v) { _offline = v; atualizarAvisoFila(); } }
+function atualizarAvisoFila() {
+  const b = document.getElementById('bannerOffline');
+  if (!b) return;
+  const n = _filaMem.size;
+  let txt = '', cor = '#455a64';
+  if (_erroFila && n) { txt = `⚠️ ${n} resposta(s) não foram aceitas pelo SharePoint. Toque aqui para ver.`; cor = '#c62828'; }
+  else if (_offline && n) txt = `📶 Sem internet · ${n} resposta(s) guardada(s) no tablet. Serão enviadas quando a conexão voltar.`;
+  else if (_offline) txt = '📶 Sem internet · mostrando a última cópia guardada no tablet.';
+  else if (n) { txt = `⏳ Enviando ${n} resposta(s) guardada(s)...`; cor = '#1565c0'; }
+  b.textContent = txt;
+  b.style.background = cor;
+  b.style.display = txt ? 'block' : 'none';
+}
+async function cliqueAvisoFila() {
+  if (_erroFila && _filaMem.size) {
+    const itens = [..._filaMem.values()].filter(i => i.erro);
+    const det = itens.map(i => `• Pergunta ${i.pergId}: ${String(i.erro).slice(0, 120)}`).join('\n');
+    if (confirm(`Estas respostas não foram aceitas pelo SharePoint:\n\n${det}\n\nOK = tentar enviar de novo.\nCancelar = ver a opção de descartar.`)) { _erroFila = ''; enviarFila(); return; }
+    if (confirm('Descartar estas respostas do tablet? Elas NÃO serão enviadas.')) {
+      for (const i of itens) await idbDel('fila', i.pergId);
+      _erroFila = '';
+      await filaRecarregarMem();
+      if (currentAuditoria) recarregarPerguntas();
+    }
+    return;
+  }
+  enviarFila();
+}
+
+// ---------- Fila de respostas ----------
+let _filaSeq = 0;
+// patch: campos da pergunta. fotos: [{ slot, blob, ext }] (enviadas antes do patch)
+async function gravarResposta(pergId, patch, fotos = []) {
+  if (MODO_TESTE) { avisarModoTeste(); return; }
+  pergId = Number(pergId);
+  const atual = await idbGet('fila', pergId);
+  const item = atual || { pergId, formId: String(currentAuditoria ? currentAuditoria.ID : ''), patch: {}, fotos: {} };
+  Object.assign(item.patch, patch);
+  Object.keys(patch).forEach(k => { const m = k.match(/^foto(\d+)$/); if (m && patch[k] === null) delete item.fotos[m[1]]; });
+  fotos.forEach(f => {
+    item.fotos[f.slot] = { id: Date.now() + '_' + (++_filaSeq), blob: f.blob, ext: f.ext };
+    delete item.patch['foto' + f.slot];
+  });
+  item.v = (item.v || 0) + 1;
+  item.em = Date.now();
+  delete item.erro;
+  await idbPut('fila', item);
+  _filaMem.set(pergId, item);
+  atualizarAvisoFila();
+  enviarFila();                 // tenta enviar já (não espera)
+}
+async function contarFila(formId) {
+  await filaRecarregarMem();
+  return [..._filaMem.values()].filter(i => !formId || String(i.formId) === String(formId)).length;
+}
+
+let _filaPromessa = null, _filaDeNovo = false;
+function enviarFila() {
+  if (_filaPromessa) { _filaDeNovo = true; return _filaPromessa; }
+  _filaPromessa = (async () => {
+    _enviando = true;
+    try {
+     do {
+      _filaDeNovo = false;
+      const itens = await idbAll('fila');
+      itens.sort((a, b) => a.em - b.em);
+      _erroFila = '';
+      for (const it of itens) {
+        try {
+          await enviarItemFila(it);
+          marcarOffline(false);
+        } catch (e) {
+          if (ehErroRede(e)) { marcarOffline(true); break; }
+          const cur = await idbGet('fila', it.pergId);
+          if (cur) { cur.erro = (e && e.message) || String(e); await idbPut('fila', cur); }
+          _erroFila = cur ? cur.erro : '';
+        }
+      }
+     } while (_filaDeNovo && !_offline);   // chegou resposta nova enquanto enviava: manda também
+    } catch (e) { /* banco indisponível */ }
+    finally {
+      _enviando = false;
+      await filaRecarregarMem();
+      _filaPromessa = null;
+    }
+  })();
+  return _filaPromessa;
+}
+async function enviarItemFila(it) {
+  if (MODO_TESTE) return;
+  const token = await getToken();
+  // 1) fotos
+  for (const slot of Object.keys(it.fotos || {})) {
+    const f = it.fotos[slot];
+    const nomeArquivo = `aud_${it.pergId}_f${slot}_${Date.now()}.${f.ext || 'jpg'}`;
+    const folder = await getFotosFolder();
+    const resp = await fetchRede(`${CONFIG.spSite}/_api/web/GetFolderByServerRelativeUrl('${folder}')/Files/add(overwrite=true,url='${nomeArquivo}')`, {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json;odata=nometadata', 'Content-Type': 'application/octet-stream' },
+      body: f.blob
+    }, 120000);
+    if (!resp.ok) throw new Error('foto não enviada (' + resp.status + ')');
+    const serverRelativeUrl = (await resp.json()).ServerRelativeUrl;
+    const json = JSON.stringify({ type: 'thumbnail', fileName: serverRelativeUrl.split('/').pop(), fieldName: 'foto' + slot,
+      serverUrl: 'https://inovaeletronicos.sharepoint.com', serverRelativeUrl });
+    // guarda o resultado na fila (se a mesma foto ainda for a atual), para não enviar duas vezes
+    const cur = await idbGet('fila', it.pergId);
+    if (cur && cur.fotos && cur.fotos[slot] && cur.fotos[slot].id === f.id) {
+      delete cur.fotos[slot];
+      cur.patch['foto' + slot] = json;
+      await idbPut('fila', cur);
+    }
+  }
+  // 2) respostas (sempre a versão mais nova da fila)
+  const cur = await idbGet('fila', it.pergId);
+  if (!cur) return;
+  if (Object.keys(cur.fotos || {}).length) return;    // chegou foto nova enquanto enviava: vai na próxima rodada
+  await spPatch(LISTS.auditoria, cur.pergId, cur.patch);
+  // 3) atualiza as cópias guardadas e tira da fila (só se ninguém mexeu nela enquanto enviava)
+  await cacheAplicarPatch(cur.pergId, cur.patch);
+  const depois = await idbGet('fila', cur.pergId);
+  if (depois && depois.v === cur.v) await idbDel('fila', cur.pergId);
+}
+// Depois de enviar, as cópias guardadas das perguntas passam a ter a resposta (para continuar certas sem internet)
+async function cacheAplicarPatch(pergId, patch) {
+  try {
+    const todos = await idbAll('cache');
+    for (const c of todos) {
+      if (!c.url.includes(LISTS.auditoria)) continue;
+      let mudou = false;
+      const aplica = x => { if (x && Number(x.ID) === Number(pergId)) { Object.assign(x, patch); mudou = true; } };
+      if (Array.isArray(c.data)) c.data.forEach(aplica); else aplica(c.data);
+      if (mudou) await idbPut('cache', c);
+    }
+  } catch { /* só a cópia local */ }
+}
+
+window.addEventListener('online', () => { marcarOffline(false); enviarFila(); });
+window.addEventListener('offline', () => marcarOffline(true));
+setInterval(() => { if (_filaMem.size) enviarFila(); }, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && _filaMem.size) enviarFila(); });
+
+// App guardado no tablet (abre mesmo sem internet). Só funciona no endereço publicado (https).
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
 
 // ===========================================================
