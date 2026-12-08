@@ -2096,7 +2096,7 @@ function sincronizarLinhas() {      // guarda o que foi digitado antes de redese
 
 function novaLinhaNC() {
   const slot = proximoSlotLivre();
-  if (!slot) { showToast(`Máximo de ${MAX_CONST} não conformidades por pergunta.`); return false; }
+  if (!slot) { showToast(`Máximo de ${MAX_CONST} evidências por pergunta.`); return false; }
   editRows.push({ slot, desc: '', local: '', fotoRaw: '', fotoUrl: null, file: null, preview: '', apagarFoto: false });
   return true;
 }
@@ -2113,7 +2113,7 @@ function removerLinhaNC(i) {
   sincronizarLinhas();
   const r = editRows[i]; if (!r) return;
   const temAlgo = r.desc.trim() || r.file || (r.fotoRaw && !r.apagarFoto);
-  if (temAlgo && !confirm('Remover esta não conformidade?')) return;
+  if (temAlgo && !confirm('Remover esta evidência?')) return;
   editRows.splice(i, 1);
   renderConstatacoes();
 }
@@ -2124,7 +2124,10 @@ function epPontChange() {
   renderConstatacoes();
 }
 
+let _aberturaSeq = 0;
 async function abrirEditPergunta(id, texto, pontuacao) {
+  const _abertura = ++_aberturaSeq;
+  currentPergunta = { id, item: {}, falhou: false, carregando: true };
   fotosNovas = {};
   editRows = []; editOrig = new Set();
   document.getElementById('epPerguntaText').textContent = texto;
@@ -2134,7 +2137,8 @@ async function abrirEditPergunta(id, texto, pontuacao) {
   document.getElementById('modalEditPergunta').classList.add('open');
 
   let item = {}, falhou = false;
-  try {
+  const _doTablet = (_perguntasCache || []).find(x => Number(x.ID) === Number(id));
+  if (_doTablet) { item = _doTablet; } else try {   // usa o que já está no tablet: abre na hora, sem esperar a internet
     const token = await getToken();
     const campos = ['ID', 'pontuacao'];
     NS_CONST.forEach(n => campos.push('descricao_constatacao' + n, 'foto' + n));
@@ -2148,6 +2152,7 @@ async function abrirEditPergunta(id, texto, pontuacao) {
     if (c) { item = c; falhou = false; }
   }
   // se não deu para ler o que já estava gravado, NÃO deixa salvar (para não apagar nada sem querer)
+  if (_abertura !== _aberturaSeq) return;   // outra pergunta foi aberta enquanto esta carregava
   currentPergunta = { id, item, falhou };
 
   for (const n of NS_CONST) {
@@ -2196,21 +2201,21 @@ function renderConstatacoes() {
     }
     html += `<div style="background:#f7f7f7;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px">
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <span style="font-size:13px;font-weight:700;color:#555">Não conformidade ${i + 1}</span>
-        <button type="button" class="icon-btn" style="width:32px;height:32px;font-size:16px" onclick="removerLinhaNC(${i})" aria-label="Remover esta não conformidade">🗑️</button>
+        <span style="font-size:13px;font-weight:700;color:#555">Evidência ${i + 1}</span>
+        <button type="button" class="icon-btn" style="width:32px;height:32px;font-size:16px" onclick="removerLinhaNC(${i})" aria-label="Remover esta evidência">🗑️</button>
       </div>
       ${locais ? `<div><label for="epLocal${i}" style="font-size:12px;font-weight:600;color:#555;display:block;margin-bottom:3px">Onde? <span style="color:#c62828">*</span></label>
         <select id="epLocal${i}" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px;background:#fff">
           <option value="">-- Selecione --</option>
           ${locais.map(l => `<option value="${l}" ${r.local === l ? 'selected' : ''}>${l === 'Ambos' ? 'Ambos (feminino e masculino)' : 'Banheiro ' + l.toLowerCase()}</option>`).join('')}
         </select></div>` : ''}
-      <textarea id="epDesc${i}" rows="2" placeholder="Descreva a não conformidade (obrigatório)"
+      <textarea id="epDesc${i}" rows="2" placeholder="Descreva a evidência (obrigatório)"
         style="width:100%;border:1px solid #ddd;border-radius:6px;padding:8px;font-size:14px;resize:vertical;box-sizing:border-box">${escapeHtml(r.desc)}</textarea>
       <div id="fotoSlot${i}" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${foto}</div>
     </div>`;
   });
   const cheio = editRows.length >= MAX_CONST;
-  html += `<button type="button" class="btn btn-sm btn-outline" style="margin:0" onclick="adicionarLinhaNC()" ${cheio ? 'disabled' : ''}>➕ Adicionar não conformidade</button>`;
+  html += `<button type="button" class="btn btn-sm btn-outline" style="margin:0" onclick="adicionarLinhaNC()" ${cheio ? 'disabled' : ''}>➕ Adicionar evidência</button>`;
   if (cheio) html += `<div style="font-size:11px;color:#888;text-align:center">Máximo de ${MAX_CONST} por pergunta.</div>`;
   container.innerHTML = html;
   editRows.forEach((r, i) => { if (r.fotoRaw && !r.apagarFoto && !r.file && r.fotoUrl) carregarFotoThumb(r.fotoUrl, i); });
@@ -2346,7 +2351,8 @@ function erroNoCampo(id, msg) {
 async function salvarPergunta() {
   const pont = document.getElementById('epPontuacao').value;
   if (!pont) { showToast('Selecione uma pontuação'); return; }
-  if (currentPergunta?.falhou) { showToast('Não consegui ler os dados desta pergunta. Feche e abra de novo.'); return; }
+  if (!currentPergunta || currentPergunta.carregando) { showToast('Aguarde a pergunta terminar de carregar e toque em Salvar de novo.'); return; }
+  if (currentPergunta.falhou) { showToast('Não consegui ler os dados desta pergunta. Feche e abra de novo.'); return; }
   if (_fotosPreparando > 0) { showToast('Aguarde a foto ficar pronta e toque em Salvar de novo.'); return; }
   sincronizarLinhas();
   const locais = opcoesLocais();
@@ -2361,14 +2367,14 @@ async function salvarPergunta() {
       return;
     }
     if (!r.desc.trim()) {
-      erroNoCampo('epDesc' + i, `Esta não conformidade tem foto, mas está sem descrição.`);
+      erroNoCampo('epDesc' + i, `Esta evidência tem foto, mas está sem descrição.`);
       return;
     }
   }
   const validas = editRows.filter(tem);
   if (pont === 'Não Conforme' && !validas.length) {
     if (!editRows.length) { novaLinhaNC(); renderConstatacoes(); }
-    erroNoCampo('epDesc0', 'Descreva a não conformidade. A foto sozinha não basta.');
+    erroNoCampo('epDesc0', 'Descreva a evidência. A foto sozinha não basta.');
     return;
   }
 
@@ -6669,7 +6675,7 @@ function closeModal(id) {
 // Fechar modal clicando fora
 document.querySelectorAll('.modal-overlay').forEach(el => {
   el.addEventListener('click', e => {
-    if (e.target === el) el.classList.remove('open');
+    if (e.target === el && el.id !== 'modalEditPergunta') el.classList.remove('open');   // a janela de resposta só fecha no ✕
   });
 });
 
